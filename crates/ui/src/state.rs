@@ -187,6 +187,14 @@ pub struct AppCtx {
     /// badge (`GROUNDED · LIVE` / `GROUNDED · LOCAL` / `LOCAL · UNSOURCED` / `GROUNDED`). Set by
     /// [`Self::grounder`] alongside `briefing`.
     pub rung: Signal<Option<GroundedRung>>,
+
+    /// The in-app **reduce-motion** switch (persisted in `settings.json`). `true` calms the ambient
+    /// decorative motion — the living-wheat sway, the star twinkle, the horizon drift — by writing
+    /// `data-reduce-motion="true"` on the document root (the WCAG 2.2.2 accessible path for motion
+    /// the OS `prefers-reduced-motion` flag is deliberately not allowed to stop). Only the motion
+    /// stops; each element keeps its static form + health color. Seeded from the OS flag on first run,
+    /// then owned by the Settings toggle. See [`crate::app`] for the root-attribute sync.
+    pub reduce_motion: Signal<bool>,
 }
 
 impl AppCtx {

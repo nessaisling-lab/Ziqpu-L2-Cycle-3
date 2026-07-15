@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use crate::components::{
     Briefing, Checkpoint, Guardrail, Legend, Onboarding, Ranked, SettingsButton, Setup,
 };
-use crate::settings::{dev_build_default, save_dev_build};
+use crate::settings::{dev_build_default, reduce_motion_persisted, save_dev_build};
 use crate::state::{build_session, ensure_local_readings, next_mode, seeded_stars, AppCtx, Phase};
 
 /// The full stylesheet, baked into the binary. Inlined as a raw `<style>` element (below) rather
@@ -76,6 +76,12 @@ pub fn App() -> Element {
     let mut draft = use_signal(|| None::<String>);
     let mut draft_pending = use_signal(|| false);
     let mut rung = use_signal(|| None::<GroundedRung>);
+    // The in-app reduce-motion switch (WCAG 2.2.2 accessible path for the ambient motion the OS
+    // reduce-motion flag is deliberately not allowed to stop). Seeds from the persisted choice; when
+    // the user has never chosen (`None`), the effect below adopts the OS `prefers-reduced-motion` as
+    // the accessible default. `Copy`, so a copy remains for the `AppCtx` literal.
+    let persisted_reduce = use_hook(reduce_motion_persisted);
+    let mut reduce_motion = use_signal(|| persisted_reduce.unwrap_or(false));
 
     // The first-run onboarding gate: a brand-new seeker (no saved profile) is walked through
     // welcome → birth chart → handle reveal before the main app. A returning seeker (any saved
@@ -194,6 +200,33 @@ pub fn App() -> Element {
         },
     );
 
+    // Adopt the OS `prefers-reduced-motion` as the reduce-motion default — but ONLY when the user has
+    // never made an explicit choice (`persisted_reduce` is `None`). A saved choice always wins, so an
+    // owner who turned motion back on keeps it on even under an OS reduce-motion flag. Best-effort and
+    // run once: if the media query can't be read, the persisted/`false` value simply stands.
+    use_future(move || async move {
+        if persisted_reduce.is_none() {
+            let mut eval = document::eval(
+                "dioxus.send(window.matchMedia('(prefers-reduced-motion: reduce)').matches);",
+            );
+            if let Ok(true) = eval.recv::<bool>().await {
+                reduce_motion.set(true);
+            }
+        }
+    });
+
+    // Mirror the reduce-motion switch onto the document root as `data-reduce-motion` — the same
+    // state→DOM bridge the theme toggle uses for `data-theme`. The stylesheet keys the ambient-motion
+    // pause off `[data-reduce-motion="true"]`. Reruns whenever the switch flips (the Settings toggle
+    // or the OS-default adoption above), so the attribute always reflects the live choice.
+    use_effect(move || {
+        let on = *reduce_motion.read();
+        let _ = document::eval(&format!(
+            "document.documentElement.setAttribute('data-reduce-motion', '{}');",
+            if on { "true" } else { "false" }
+        ));
+    });
+
     let ctx = AppCtx {
         session,
         phase,
@@ -241,6 +274,7 @@ pub fn App() -> Element {
         draft_pending,
         drafter,
         rung,
+        reduce_motion,
     };
     use_context_provider(|| ctx.clone());
 

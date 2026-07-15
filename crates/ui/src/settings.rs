@@ -38,6 +38,15 @@ pub struct SettingsFile {
     /// (on, since we're still building). Persisted so the chosen view survives a restart.
     #[serde(default)]
     pub dev_build: Option<bool>,
+    /// The in-app **reduce-motion** switch — the WCAG 2.2.2 accessible path for the ambient
+    /// decorative motion (the living-wheat sway, the star twinkle, the horizon drift) that is
+    /// deliberately exempt from the OS `prefers-reduced-motion` flag. `Some(true)` calms that motion;
+    /// `Some(false)` keeps it moving **even when the OS asks to reduce motion** (the owner's explicit
+    /// override). Absent → follow the OS `prefers-reduced-motion` as the accessible default (see
+    /// [`reduce_motion_persisted`] / [`crate::app`]). The `None`/`Some(false)` distinction matters:
+    /// don't collapse them. Persisted so the choice survives a restart.
+    #[serde(default)]
+    pub reduce_motion: Option<bool>,
 }
 
 /// Whether the developer build is on — premium features unlocked. Defaults to **on** while we're
@@ -51,6 +60,21 @@ pub fn dev_build_default() -> bool {
 pub fn save_dev_build(on: bool) {
     let mut settings = load_settings();
     settings.dev_build = Some(on);
+    save_settings(&settings);
+}
+
+/// The persisted reduce-motion choice, or `None` when the user has never set it. A `None` means the
+/// caller should fall back to the OS `prefers-reduced-motion` as the accessible default; a `Some`
+/// (either value) is an explicit choice that always wins over the OS flag.
+pub fn reduce_motion_persisted() -> Option<bool> {
+    load_settings().reduce_motion
+}
+
+/// Persist just the reduce-motion switch, leaving the other fields untouched. Best-effort (a failed
+/// read/write is swallowed — never panics).
+pub fn save_reduce_motion(on: bool) {
+    let mut settings = load_settings();
+    settings.reduce_motion = Some(on);
     save_settings(&settings);
 }
 
@@ -167,5 +191,37 @@ pub fn active_mode_label() -> &'static str {
         "Live · Anthropic (Claude)"
     } else {
         "Offline template · no key set"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `settings.json` written **before** the reduce-motion switch existed (no `reduce_motion`
+    /// key) still deserializes, with the field defaulting to `None` — the back-compat contract that
+    /// keeps old installs loading, and the `None` that signals "fall back to the OS flag".
+    #[test]
+    fn legacy_settings_without_reduce_motion_loads_none() {
+        let legacy =
+            r#"{"openrouter_key":"sk-or-v1-x","model":null,"local_url":null,"dev_build":true}"#;
+        let s: SettingsFile = serde_json::from_str(legacy).expect("legacy settings deserialize");
+        assert_eq!(s.reduce_motion, None);
+        assert_eq!(s.dev_build, Some(true));
+    }
+
+    /// The reduce-motion switch round-trips through serde, and `Some(false)` (the explicit
+    /// motion-ON-even-under-OS-reduce override) is preserved distinctly from `None`.
+    #[test]
+    fn reduce_motion_round_trips() {
+        for choice in [None, Some(true), Some(false)] {
+            let s = SettingsFile {
+                reduce_motion: choice,
+                ..Default::default()
+            };
+            let restored: SettingsFile =
+                serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(restored.reduce_motion, choice);
+        }
     }
 }

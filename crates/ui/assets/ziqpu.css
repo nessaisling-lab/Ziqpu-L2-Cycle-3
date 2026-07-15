@@ -211,6 +211,23 @@ header{
 .settings-saved{
   font:600 11px/1 var(--f-mono);letter-spacing:.08em;color:var(--malachite);
 }
+/* ---- reduce-motion switch — a labeled sliding toggle. It is a `role="switch"` button, so it is
+   keyboard-operable and announces its on/off state to assistive tech (unlike a styled div). ---- */
+.settings-toggle{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:6px 0 14px}
+.settings-toggle__copy{min-width:0}
+.settings-toggle__copy .settings-opt{display:block;font-size:12px;line-height:1.5;margin-top:2px}
+.switch{
+  flex:none;position:relative;width:44px;height:24px;padding:0;cursor:pointer;
+  background:var(--parchment-2);border:1px solid var(--gold-line);border-radius:999px;transition:.18s;
+}
+.switch__knob{
+  position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;
+  background:var(--ink-faint);transition:.18s;
+}
+.switch--on{background:color-mix(in srgb,var(--gold) 30%,transparent);border-color:var(--gold)}
+.switch--on .switch__knob{left:22px;background:var(--gold-deep)}
+.switch:hover{border-color:var(--gold)}
+.switch:focus-visible{outline:2px solid var(--lapis);outline-offset:2px}
 .barnote{
   font:600 11px/1 var(--f-mono);letter-spacing:.1em;text-transform:uppercase;
   color:var(--ink-faint);border:1px solid var(--gold-line);border-radius:999px;padding:6px 11px;
@@ -352,10 +369,27 @@ header{
    wilt lean is baked into the SVG on top of this). */
 @keyframes sway{from{transform:rotate(-4deg)}to{transform:rotate(4deg)}}
 /* DELIBERATE PRODUCT CHOICE: the wheat sway is ambient/brand decorative motion, core to the
-   experience, so it animates at full amplitude REGARDLESS of the OS "reduce motion" setting — it is
-   NOT disabled under prefers-reduced-motion:reduce. (Product owner kept seeing no motion because
-   their OS reduce-motion was on.) The gentle sway is not vestibular-triggering; the accessible
-   follow-up is a future in-app motion toggle rather than deferring to the OS flag. */
+   experience, so by default it animates at full amplitude REGARDLESS of the OS "reduce motion" flag
+   alone — it is NOT gated on prefers-reduced-motion:reduce on its own. (Product owner kept seeing no
+   motion because their OS reduce-motion was on.) The accessible path is the in-app "Reduce motion"
+   switch (Settings) — see the `[data-reduce-motion="true"]` rule below — which the owner can turn
+   back OFF to keep the sway even under an OS reduce-motion flag. The switch DEFAULTS to the OS flag on
+   first run (WCAG 2.2.2, Level A), then honors the explicit choice. */
+
+/* ---- in-app "Reduce motion" switch (WCAG 2.2.2 accessible path) ----
+   `data-reduce-motion="true"` is written on <html> from the persisted Settings switch (see
+   app.rs). It pauses the continuously-looping ambient decorative motion that the OS flag is
+   deliberately not allowed to stop — the living-wheat sway, the star twinkle, and the horizon drift
+   — plus the phase/card entrance beats. Only motion stops: each wheat plot keeps its static form +
+   health color, and the pending red→green→gold loader wash (a functional cue, not vestibular motion)
+   is left running. */
+:root[data-reduce-motion="true"] .wheat .stalk--a,
+:root[data-reduce-motion="true"] .wheat .stalk--b,
+:root[data-reduce-motion="true"] .wheat .stalk--c,
+:root[data-reduce-motion="true"] .star,
+:root[data-reduce-motion="true"] .wheat-horizon,
+:root[data-reduce-motion="true"] .phase{animation:none!important}
+:root[data-reduce-motion="true"] .card{animation:none!important;transition:none!important}
 
 /* ---- ambient wheat horizon — a faint stand of grain along the very bottom of the page, behind
    .wrap (like .sky), purely atmospheric. A tiled stalk silhouette, low opacity, with a slow ambient
@@ -672,11 +706,11 @@ td.b{color:var(--ink)}
   filter:drop-shadow(0 0 4px color-mix(in srgb,#fff 70%,transparent));
 }
 /* DELIBERATE PRODUCT CHOICE: the star twinkle is ambient/brand decorative motion, core to the
-   experience, so it animates at full REGARDLESS of the OS "reduce motion" setting — it is NOT
-   disabled or calmed under prefers-reduced-motion:reduce. (Product owner kept seeing a frozen sky
-   because their OS reduce-motion was on.) Twinkle is opacity+scale only — gentle, no translation —
-   so it is not vestibular-triggering; the accessible follow-up is a future in-app motion toggle
-   rather than deferring to the OS flag. */
+   experience, so by default it animates REGARDLESS of the OS "reduce motion" flag alone — it is NOT
+   gated on prefers-reduced-motion:reduce on its own. (Product owner kept seeing a frozen sky because
+   their OS reduce-motion was on.) The accessible path is the in-app "Reduce motion" switch (Settings),
+   which pauses the twinkle via `[data-reduce-motion="true"]` (see the wheat-sway block above) and
+   defaults to the OS flag on first run. */
 
 /* Local reading mode — the malachite/green sibling of the lapis Live and muted Raw toggle chips. */
 .mode-toggle--local{color:var(--malachite);border-color:color-mix(in srgb,var(--gold) 45%,var(--malachite))}

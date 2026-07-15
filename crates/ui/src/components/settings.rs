@@ -11,12 +11,18 @@ use dioxus::prelude::*;
 
 use crate::components::ModelPanel;
 use crate::settings::{
-    active_mode_label, apply_settings_live, load_settings, save_settings, SettingsFile,
+    active_mode_label, apply_settings_live, load_settings, save_reduce_motion, save_settings,
+    SettingsFile,
 };
+use crate::state::AppCtx;
 
 #[component]
 pub fn SettingsButton() -> Element {
     let mut open = use_signal(|| false);
+
+    // The reduce-motion switch lives in the shared context (App owns the root-attribute sync); this
+    // panel just reads its live state and writes the user's explicit choice through to disk.
+    let mut reduce_motion = use_context::<AppCtx>().reduce_motion;
 
     // Seed the fields once from the persisted settings (empty strings when unset).
     let initial = use_hook(load_settings);
@@ -35,13 +41,15 @@ pub fn SettingsButton() -> Element {
         let k = key.read().trim().to_string();
         let m = model.read().trim().to_string();
         let u = local_url.read().trim().to_string();
+        // Preserve the switches this credential-only modal doesn't edit (dev-build, reduce-motion) —
+        // a bare literal would silently reset them to their defaults on Save.
+        let prev = crate::settings::load_settings();
         let file = SettingsFile {
             openrouter_key: (!k.is_empty()).then_some(k),
             model: (!m.is_empty()).then_some(m),
             local_url: (!u.is_empty()).then_some(u),
-            // Preserve the developer-build switch — this modal only edits credentials, and a bare
-            // literal would silently reset the entitlement to its default on Save.
-            dev_build: crate::settings::load_settings().dev_build,
+            dev_build: prev.dev_build,
+            reduce_motion: prev.reduce_motion,
         };
         // Persist to disk (0600 on Unix) AND apply to the live environment so the next reading uses
         // it immediately — no restart. The user chose these by hand, so live apply overrides env.
@@ -168,6 +176,35 @@ pub fn SettingsButton() -> Element {
 
                     hr { class: "settings-sep" }
                     ModelPanel {}
+
+                    hr { class: "settings-sep" }
+                    // ---- Accessibility: reduce motion (WCAG 2.2.2) ----
+                    // A `role="switch"` button (keyboard-operable for free, unlike a bare div) that
+                    // calms the ambient decorative motion — the swaying wheat, the twinkling stars, the
+                    // drifting horizon. Static form + health colors stay; only the motion stops.
+                    div { class: "settings-toggle",
+                        div { class: "settings-toggle__copy",
+                            span { class: "settings-label", "Reduce motion" }
+                            span { class: "settings-opt",
+                                "Calm the swaying wheat, twinkling stars, and drifting horizon. "
+                                "Static form and health colors stay. Defaults to your system setting."
+                            }
+                        }
+                        button {
+                            class: if *reduce_motion.read() { "switch switch--on" } else { "switch" },
+                            r#type: "button",
+                            role: "switch",
+                            "aria-checked": if *reduce_motion.read() { "true" } else { "false" },
+                            "aria-label": "Reduce motion",
+                            onclick: move |_| {
+                                let on = !*reduce_motion.read();
+                                reduce_motion.set(on);
+                                // Persist the explicit choice — from now on it wins over the OS flag.
+                                save_reduce_motion(on);
+                            },
+                            span { class: "switch__knob" }
+                        }
+                    }
 
                     div { class: "settings-foot",
                         span { class: "settings-active",
