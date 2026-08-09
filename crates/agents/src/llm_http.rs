@@ -132,6 +132,94 @@ pub(crate) fn openai_tool_turn(
     value.get("choices")?.get(0)?.get("message").cloned()
 }
 
+/// One **Anthropic** tool-calling turn, translated to and from the OpenAI shape the loop speaks.
+///
+/// # Why a translation rather than a second loop
+///
+/// The agentic loop in [`crate::tools`] was written against the OpenAI shape, and until this existed
+/// that was the ONLY shape it could speak — so deep research worked on a local `llama-server` and on
+/// OpenRouter, and silently did nothing at all on Anthropic. A seeker paying for the provider this
+/// app recommends first got no open-web research and no explanation.
+///
+/// Anthropic's Messages API differs in four ways that matter here, all handled below:
+///
+/// 1. tools are `{name, description, input_schema}`, not `{type:"function", function:{…}}`;
+/// 2. the system prompt is a top-level field, not a message;
+/// 3. a tool call arrives as a `tool_use` **content block**, not a `tool_calls` array;
+/// 4. a tool result goes back as a `tool_result` block in a **user** message, not a `role:"tool"`
+///    message.
+///
+/// Translating at the edge keeps one loop with one set of tests, rather than two loops that drift.
+pub(crate) fn anthropic_tool_turn(
+    api_key: &str,
+    model: &str,
+    system: &str,
+    messages: &[serde_json::Value],
+    tools: &[serde_json::Value],
+) -> Option<serde_json::Value> {
+    // OpenAI tool spec -> Anthropic tool spec.
+    let anthropic_tools: Vec<serde_json::Value> = tools
+        .iter()
+        .filter_map(|t| {
+            let f = t.get("function")?;
+            Some(serde_json::json!({
+                "name": f.get("name")?,
+                "description": f.get("description").cloned().unwrap_or_default(),
+                "input_schema": f.get("parameters").cloned()
+                    .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
+            }))
+        })
+        .collect();
+
+    let mut body = serde_json::json!({
+        "model": model,
+        "max_tokens": 1024,
+        "system": system,
+        "messages": messages,
+    });
+    if !anthropic_tools.is_empty() {
+        body["tools"] = serde_json::json!(anthropic_tools);
+    }
+
+    let text = post_json(
+        "https://api.anthropic.com/v1/messages",
+        &[
+            ("x-api-key", api_key),
+            ("anthropic-version", "2023-06-01"),
+            ("content-type", "application/json"),
+        ],
+        &body.to_string(),
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let blocks = value.get("content")?.as_array()?;
+
+    // Anthropic content blocks -> the OpenAI-shaped assistant message the loop expects.
+    let mut text_out = String::new();
+    let mut tool_calls = Vec::new();
+    for b in blocks {
+        match b.get("type").and_then(|t| t.as_str()) {
+            Some("text") => text_out.push_str(b.get("text").and_then(|t| t.as_str()).unwrap_or("")),
+            Some("tool_use") => tool_calls.push(serde_json::json!({
+                "id": b.get("id").cloned().unwrap_or_default(),
+                "type": "function",
+                "function": {
+                    "name": b.get("name").cloned().unwrap_or_default(),
+                    // The loop parses arguments as a JSON *string*, as OpenAI sends them; Anthropic
+                    // sends a parsed object, so it is re-encoded rather than special-cased upstream.
+                    "arguments": b.get("input").map(|i| i.to_string()).unwrap_or_else(|| "{}".into()),
+                }
+            })),
+            _ => {}
+        }
+    }
+
+    let mut msg = serde_json::json!({ "role": "assistant", "content": text_out });
+    if !tool_calls.is_empty() {
+        msg["tool_calls"] = serde_json::json!(tool_calls);
+    }
+    Some(msg)
+}
+
 /// Whether the last model call on **this thread** failed because the provider itself could not
 /// serve it — a 429 (quota or rate limit) or a 5xx.
 ///

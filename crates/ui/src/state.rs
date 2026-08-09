@@ -457,17 +457,22 @@ pub fn fetch_grounded(
         return agents::fetch_approved(&MockGroundedSource, choice, approval)
             .unwrap_or_else(|_| unreachable!("authorization checked above"));
     }
-    // The **agentic research** path — the model drives which real sources to query via the tool loop
-    // (needs a served tool-capable local model). It runs when the human approved the deeper open-web
-    // reach at the checkpoint (`deep_web`), or when `ZIQPU_RESEARCH` opts in globally. `deep_web` (or
-    // `ZIQPU_RESEARCH_DEEP`) also adds the gated open-web news tool. It **falls back to the
-    // deterministic multi-source composite** whenever the loop collects nothing (no served model /
-    // offline), so approving the deeper reach can only ADD reach, never lose the reliable grounding.
+    // The **agentic research** path — the model drives which real sources to query via the tool loop.
+    // It runs when the human approved the deeper open-web reach at the checkpoint (`deep_web`), or
+    // when `ZIQPU_RESEARCH` opts in globally. `deep_web` (or `ZIQPU_RESEARCH_DEEP`) also adds the
+    // gated open-web tools. It **falls back to the deterministic multi-source composite** whenever
+    // the loop collects nothing, so approving the deeper reach can only ADD reach, never lose the
+    // reliable grounding.
+    //
+    // `from_env`, not `local_from_env`: this call site was the reason deep research only ever ran
+    // against a served local model. A seeker who had chosen Anthropic or OpenRouter — and whose key
+    // the app was already using to WRITE the reading — got no research at all, silently, because
+    // the one constructor here could only name localhost.
     let research = deep_web || std::env::var("ZIQPU_RESEARCH").is_ok();
     if research {
         let deep = deep_web || std::env::var("ZIQPU_RESEARCH_DEEP").is_ok();
-        let researched =
-            agents::research_grounded(choice, &agents::ResearchConfig::local_from_env(), deep);
+        let (cfg, _provider) = agents::ResearchConfig::from_env();
+        let researched = agents::research_grounded(choice, &cfg, deep);
         // `merge_sink` labels an all-empty result "(no public signals)"; anything else is real.
         if researched.source != "(no public signals)" {
             return researched;

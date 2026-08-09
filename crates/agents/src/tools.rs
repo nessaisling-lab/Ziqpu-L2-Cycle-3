@@ -54,14 +54,27 @@ pub fn run_tool_loop(
     max_steps: usize,
 ) -> Option<String> {
     let tool_specs: Vec<Value> = tools.iter().map(|t| t.spec()).collect();
-    let mut messages = vec![
-        json!({ "role": "system", "content": system }),
-        json!({ "role": "user", "content": user }),
-    ];
+    // Anthropic carries the system prompt as a top-level field and REJECTS a `role:"system"`
+    // message, so it is only seeded into the transcript for the OpenAI shape.
+    let mut messages = if base_url.contains("api.anthropic.com") {
+        vec![json!({ "role": "user", "content": user })]
+    } else {
+        vec![
+            json!({ "role": "system", "content": system }),
+            json!({ "role": "user", "content": user }),
+        ]
+    };
 
     for _ in 0..max_steps {
-        let assistant =
-            crate::llm_http::openai_tool_turn(base_url, api_key, model, &messages, &tool_specs)?;
+        // Anthropic's Messages API is a different protocol, not a different base URL — see
+        // `llm_http::anthropic_tool_turn`. Routing here rather than duplicating the loop keeps one
+        // set of tests over one control flow; only the edge translation differs.
+        let anthropic = base_url.contains("api.anthropic.com");
+        let assistant = if anthropic {
+            crate::llm_http::anthropic_tool_turn(api_key, model, system, &messages, &tool_specs)?
+        } else {
+            crate::llm_http::openai_tool_turn(base_url, api_key, model, &messages, &tool_specs)?
+        };
 
         let calls = assistant
             .get("tool_calls")
@@ -118,11 +131,25 @@ pub fn run_tool_loop(
             // grounded tool returns whatever the sources said. Fenced for the same reason the
             // prompt's signals are — the model reads instructions and fetched bytes as one stream,
             // so the boundary has to be marked or it does not exist.
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": id,
-                "content": crate::fence::as_data(&result),
-            }));
+            // The two protocols want the result in different envelopes: OpenAI takes a
+            // `role:"tool"` message keyed by id, Anthropic takes a `tool_result` content block
+            // inside a USER message. Same fenced payload either way.
+            messages.push(if anthropic {
+                json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": crate::fence::as_data(&result),
+                    }],
+                })
+            } else {
+                json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": crate::fence::as_data(&result),
+                })
+            });
         }
     }
 
