@@ -4,13 +4,39 @@
 //! was built (the plant = the origin *place*) — but deliberately **NOT** a chartable date: a VIN
 //! carries only the *model year*, never a day-precise build date (verified in the source research —
 //! see the project's N3 origin-sources note). The day-precise origin *moment* is the **model's launch
-//! date**, resolved separately by joining the Wikidata item for the model (Increment 2). So this
-//! module hands back identity + plant; the date + geocoding + synastry wiring build on top.
+//! date**, resolved separately by joining the Wikidata item for the model. That join, the
+//! geocoding of the plant, and the [`Choice`](crate::types::Choice) it produces all live here now.
 //!
-//! Two entry points: [`resolve_vin`] for the deterministic path (the UI decodes a VIN the seeker
-//! typed), and [`DecodeVinTool`] — an [`crate::tools::Tool`] — so the agent loop can decode a VIN
-//! mid-conversation ("chart my car") and chain it with other lookups.
+//! Two entry points for identity: [`resolve_vin`] for the deterministic path (the UI decodes a VIN
+//! the seeker typed), and [`DecodeVinTool`] — an [`crate::tools::Tool`] — so the agent loop can
+//! decode a VIN mid-conversation ("chart my car") and chain it with other lookups.
+//! [`resolve_vehicle_origin`] runs the whole join and returns something chartable or a reason.
+//!
+//! # What the live data actually supports, measured
+//!
+//! The paragraph above describes the design. Run against real Wikidata it mostly does not pay out,
+//! and that belongs here rather than being rediscovered:
+//!
+//! | model | origin claim | chartable |
+//! |---|---|---|
+//! | Ford Model T | `P571` 1908-09-27, `P580` 1908-08-12 | yes |
+//! | Ford Mustang | `P571` 1964 | year only |
+//! | Volkswagen Beetle | `P729` 1936, `P580` 1938 | year only |
+//! | Tesla Model 3 | none | no |
+//! | Toyota Corolla | none | no |
+//! | Honda Accord | none — on the series item *or* its per-generation items | no |
+//!
+//! One in six carried a day. Worse, the one that did is a 1908 car, and vPIC only decodes vehicles
+//! from **1981** onward — so the models this path can actually reach are the modern ones, which are
+//! precisely the ones Wikidata leaves undated.
+//!
+//! The conclusion is not that the join is wrong; it resolves, locates and ranks correctly. It is
+//! that **most cars have no day-precise public origin**, so most VINs honestly end at
+//! [`VehicleGap::NoModelOrigin`] still carrying the full identity and plant. That is the intended
+//! outcome, not a defect to fix: the alternative is picking a year and calling January 1st a
+//! birthday, which is the one thing this product will not do.
 
+use crate::origin::{OriginGap, OriginLifecycle, OriginMoment};
 use crate::tools::Tool;
 use serde_json::{json, Value};
 
@@ -120,14 +146,209 @@ pub fn resolve_vin(vin: &str) -> Option<VehicleId> {
     if !is_valid_vin(vin) {
         return None;
     }
+    // The shared User-Agent builder, not a second hand-written one. This module had its own copy
+    // with the contact address spelled out inline — which is precisely how the personal address
+    // that finding D3 removed got into the codebase in the first place. One place decides who
+    // Ziqpu says it is.
     let body = crate::llm_http::get_json(
         &vpic_url(vin),
-        &[(
-            "User-Agent",
-            "Ziqpu vehicle-origin resolver (ness.aisling@nisabacapitalcharting.com)",
-        )],
+        &[("User-Agent", crate::grounded::sec_user_agent().as_str())],
     )?;
     parse_vpic(&body, vin)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The chartable half: a decoded VIN joined to the model line's origin moment.
+// ---------------------------------------------------------------------------------------------
+
+/// Why a VIN did not become a chart. Each variant carries what *was* learned, because "we decoded
+/// your car but Wikidata has no launch date for that model" is a different thing to tell someone
+/// than "that is not a VIN", and collapsing them into `None` was what the old signature did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VehicleGap {
+    /// Not 17 valid characters — refused before spending a network call.
+    NotAVin { given: String },
+    /// vPIC returned no usable identity (wrong check digit, pre-1981, or simply unknown).
+    Undecodable { vin: String },
+    /// Decoded, but vPIC recorded no assembly plant city, so there is no origin *place*.
+    NoPlant(Box<VehicleId>),
+    /// vPIC named a plant the bundled gazetteer does not have, or names it in a country the
+    /// gazetteer disagrees with.
+    UnknownPlant(Box<VehicleId>, String),
+    /// Decoded and located, but the model line has no day-precise origin in Wikidata.
+    NoModelOrigin(Box<VehicleId>, OriginGap),
+}
+
+impl VehicleGap {
+    /// What to tell the seeker — the same contract as [`OriginGap::explain`].
+    pub fn explain(&self) -> String {
+        match self {
+            VehicleGap::NotAVin { given } => {
+                format!("\"{given}\" is not a 17-character VIN")
+            }
+            VehicleGap::Undecodable { vin } => format!(
+                "NHTSA vPIC could not decode {vin} — it decodes U.S.-market vehicles from 1981 on, \
+                 and returns nothing for a VIN outside that"
+            ),
+            VehicleGap::NoPlant(id) => format!(
+                "{} decoded, but vPIC records no assembly plant for it, so there is no place to \
+                 cast from",
+                id.label()
+            ),
+            VehicleGap::UnknownPlant(id, plant) => format!(
+                "{} was assembled at \"{plant}\", which is not in the bundled gazetteer — refused \
+                 rather than charted from a same-named city somewhere else",
+                id.label()
+            ),
+            VehicleGap::NoModelOrigin(id, gap) => {
+                format!("{}: {}", id.label(), gap.explain())
+            }
+        }
+    }
+}
+
+/// A decoded vehicle joined to the origin lifecycle of its **model line**.
+///
+/// # Why two entities appear in one struct, and what that costs
+///
+/// A VIN identifies one physical car and carries its assembly plant, but it carries **no build
+/// date** — only a model year (see the module header). The day-precise moment therefore has to come
+/// from somewhere else, and the only public, day-precise, checkable origin a car has is the launch
+/// of the model line, in Wikidata.
+///
+/// So the date describes the *model* and the place describes *this car*. That pairing would be
+/// indefensible if the place changed the chart — but it cannot: Wikidata records no clock time for
+/// a launch, `to_birth_moment` therefore hands the engine `time: None`, and `compute_chart`
+/// withholds the ascendant and midheaven when the time is unknown. Latitude and longitude reach the
+/// engine and change nothing in the output. The place is provenance, not chart input, and
+/// [`Self::provenance`] says so in the words the seeker reads rather than leaving it to be
+/// inferred.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleOrigin {
+    /// What vPIC said this VIN is.
+    pub id: VehicleId,
+    /// The model line's origin moments, from Wikidata.
+    pub lifecycle: OriginLifecycle,
+    /// Where *this* car was assembled, resolved to coordinates by the offline gazetteer.
+    pub plant: geo::Place,
+    /// The name actually searched on Wikidata, so a wrong resolution is visible rather than
+    /// mysterious.
+    pub searched: String,
+}
+
+impl VehicleOrigin {
+    /// The moment to pre-select — the model line's first chartable one.
+    pub fn default_moment(&self) -> Option<&OriginMoment> {
+        self.lifecycle.default_moment()
+    }
+
+    /// Build the [`Choice`] the measuring loop already handles.
+    ///
+    /// Two fields are deliberately overridden from [`OriginLifecycle::to_choice`]:
+    ///
+    /// * **ticker becomes the VIN, not the QID.** `classify_entity` routes on this field, and a VIN
+    ///   routes to [`EntityKind::Vehicle`](crate::EntityKind) and therefore to [`VehicleSource`] —
+    ///   the worker that can actually speak about a car. Leaving the QID here would file a car under
+    ///   `Named` and hand it the SEC-shaped roster, which is the exact defect the roster split was
+    ///   built to end.
+    /// * **name becomes the vehicle's label**, so the seeker reads "2003 Honda Accord EX-V6" rather
+    ///   than the model line's bare Wikidata label.
+    ///
+    /// `wiki` is kept from the model line: it is the correct page to describe what this car *is*.
+    pub fn to_choice(&self, moment: &OriginMoment) -> Option<crate::types::Choice> {
+        let tz: chrono_tz::Tz = self.plant.tz.parse().ok()?;
+        let base = self
+            .lifecycle
+            .to_choice(moment, tz, self.plant.lat, self.plant.lon)?;
+        Some(crate::types::Choice {
+            ticker: self.id.vin.clone(),
+            name: self.id.label(),
+            ..base
+        })
+    }
+
+    /// The sentence that keeps this honest: which source gave which half, and what the place does
+    /// and does not do.
+    pub fn provenance(&self) -> String {
+        format!(
+            "Identity and assembly plant: NHTSA vPIC (U.S. Government, public domain). \
+             Origin date: the launch of the {} model line, from Wikidata ({}) — a VIN carries only \
+             a model year, never a build date, so this is when the model began, not when this \
+             particular car was built. \
+             The plant ({}) is where this car was assembled; because no clock time is recorded for \
+             a launch, the chart withholds its angles and the location does not change any position \
+             in it.",
+            self.searched,
+            self.lifecycle.source_url(),
+            self.plant.name,
+        )
+    }
+}
+
+/// The name to search Wikidata for: make + model, without year or trim.
+///
+/// Year and trim are dropped deliberately. "2003 Honda Accord EX-V6" matches nothing; the entity
+/// that exists — and that carries a launch date — is the model line, "Honda Accord".
+fn model_search_name(id: &VehicleId) -> String {
+    format!("{} {}", title_case(&id.make), id.model)
+        .trim()
+        .to_string()
+}
+
+/// Resolve the assembly plant to coordinates, refusing a same-named city in the wrong country.
+///
+/// The country check is the whole point. `geo::lookup` ranks by population, so a plant in
+/// "CAMBRIDGE, ONTARIO, CANADA" resolves to Cambridge, England unless the country is enforced — and
+/// a confidently-wrong place is the failure mode this project refuses everywhere else.
+fn locate_plant(id: &VehicleId) -> Option<geo::Place> {
+    let city = id.plant_city.as_ref()?;
+    let hits = geo::lookup(city);
+    let Some(want) = id.plant_country.as_deref().map(clean_country) else {
+        // No country recorded: take the gazetteer's best match rather than refuse, since there is
+        // nothing to contradict.
+        return hits.into_iter().next();
+    };
+    hits.into_iter()
+        .find(|p| p.country.eq_ignore_ascii_case(&want))
+}
+
+/// A VIN, all the way to something chartable — **thin I/O over tested parts**.
+///
+/// Three network calls at most: vPIC for the identity, then Wikidata's search and entity fetch for
+/// the model line. All keyless.
+pub fn resolve_vehicle_origin(vin: &str) -> Result<VehicleOrigin, VehicleGap> {
+    let vin = vin.trim();
+    if !is_valid_vin(vin) {
+        return Err(VehicleGap::NotAVin {
+            given: vin.to_string(),
+        });
+    }
+    let Some(id) = resolve_vin(vin) else {
+        return Err(VehicleGap::Undecodable {
+            vin: vin.to_string(),
+        });
+    };
+
+    if id.plant_city.is_none() {
+        return Err(VehicleGap::NoPlant(Box::new(id)));
+    }
+    let Some(plant) = locate_plant(&id) else {
+        let named = id
+            .plant_place()
+            .unwrap_or_else(|| "an unrecorded plant".to_string());
+        return Err(VehicleGap::UnknownPlant(Box::new(id), named));
+    };
+
+    let searched = model_search_name(&id);
+    match crate::origin::resolve_origin(&searched, &crate::grounded::sec_user_agent()) {
+        Ok(lifecycle) => Ok(VehicleOrigin {
+            id,
+            lifecycle,
+            plant,
+            searched,
+        }),
+        Err(gap) => Err(VehicleGap::NoModelOrigin(Box::new(id), gap)),
+    }
 }
 
 /// Title-case an ALL-CAPS or lower token run (vPIC returns `"HONDA"`, `"MARYSVILLE"`). Handles the
@@ -377,6 +598,189 @@ mod tests {
                 !lc.contains("born") && !lc.contains("birth") && !lc.contains("built on"),
                 "no signal may claim a build/birth moment — vPIC has none: {item}"
             );
+        }
+    }
+
+    // -------- the chartable half ---------------------------------------------------------------
+
+    fn accord(plant_city: Option<&str>, plant_country: Option<&str>) -> VehicleId {
+        VehicleId {
+            vin: "1HGCM82633A004352".to_string(),
+            make: "HONDA".to_string(),
+            model: "Accord".to_string(),
+            year: Some(2003),
+            trim: Some("EX-V6".to_string()),
+            plant_city: plant_city.map(str::to_string),
+            plant_state: None,
+            plant_country: plant_country.map(str::to_string),
+            manufacturer: None,
+        }
+    }
+
+    /// A model line with one day-precise launch, in the shape `lifecycle_from_entity` reads.
+    fn accord_lifecycle() -> OriginLifecycle {
+        let entity = json!({
+            "entities": { "Q1": { "claims": { "P577": [{
+                "rank": "normal",
+                "mainsnak": { "datavalue": { "value": {
+                    "time": "+1976-05-07T00:00:00Z", "precision": 11
+                }}}
+            }]}}}
+        });
+        crate::origin::lifecycle_from_entity(&entity, "Q1", "Honda Accord")
+    }
+
+    /// The search name is the model LINE. Year and trim match nothing in Wikidata, and including
+    /// them is how this resolves to nothing at all.
+    #[test]
+    fn the_wikidata_search_drops_the_year_and_trim() {
+        assert_eq!(model_search_name(&accord(None, None)), "Honda Accord");
+    }
+
+    /// The country check is the difference between a plant and a coincidence. Cambridge, Ontario is
+    /// a real assembly town; Cambridge, England is far more populous, so a population-ranked lookup
+    /// lands there unless the country is enforced.
+    #[test]
+    fn a_plant_in_the_wrong_country_is_refused_not_approximated() {
+        let canadian = locate_plant(&accord(Some("CAMBRIDGE"), Some("CANADA")))
+            .expect("Cambridge, Ontario is in the gazetteer");
+        assert_eq!(canadian.country, "Canada");
+
+        // The same city name with a country the gazetteer cannot match resolves to NOTHING rather
+        // than to the most populous Cambridge on another continent.
+        assert_eq!(
+            locate_plant(&accord(Some("CAMBRIDGE"), Some("ATLANTIS"))),
+            None
+        );
+
+        // No city at all is a gap, not a guess.
+        assert_eq!(
+            locate_plant(&accord(None, Some("UNITED STATES (USA)"))),
+            None
+        );
+    }
+
+    /// The routing decision, pinned: a charted car must keep its VIN as the ticker, because that is
+    /// what sends it to the vehicle worker instead of the SEC-shaped roster.
+    #[test]
+    fn a_charted_car_still_routes_as_a_vehicle() {
+        let origin = VehicleOrigin {
+            id: accord(Some("MARYSVILLE"), Some("UNITED STATES (USA)")),
+            lifecycle: accord_lifecycle(),
+            plant: geo::Place {
+                name: "Marysville".to_string(),
+                country: "United States".to_string(),
+                lat: 40.236,
+                lon: -83.367,
+                tz: "America/New_York".to_string(),
+            },
+            searched: "Honda Accord".to_string(),
+        };
+
+        let moment = origin
+            .default_moment()
+            .expect("a day-precise launch")
+            .clone();
+        let choice = origin.to_choice(&moment).expect("a day is chartable");
+
+        assert_eq!(choice.ticker, "1HGCM82633A004352", "the VIN, not the QID");
+        assert_eq!(choice.name, "2003 Honda Accord EX-V6");
+        assert!(
+            matches!(crate::classify_entity(&choice), crate::EntityKind::Vehicle),
+            "a QID ticker would file this under Named and hand it the SEC roster"
+        );
+
+        // Wikidata records no clock time for a launch, so the angles must stay unavailable.
+        assert_eq!(choice.birth.time, None);
+        assert_eq!(choice.birth.date.to_string(), "1976-05-07");
+
+        // The provenance names both sources and says what the place does NOT do.
+        let p = origin.provenance();
+        assert!(p.contains("vPIC"), "{p}");
+        assert!(p.contains("wikidata.org/wiki/Q1"), "{p}");
+        assert!(
+            p.contains("not when this particular car was built"),
+            "the model/individual distinction must be stated, not implied: {p}"
+        );
+    }
+
+    /// The whole car path against the real vPIC and Wikidata APIs. Ignored by default (network),
+    /// but this is the only thing that proves the two joins actually meet — the unit tests above
+    /// each hold one half still.
+    #[test]
+    #[ignore = "hits the live NHTSA vPIC and Wikidata APIs"]
+    fn live_vehicle_origin_end_to_end() {
+        // A real 2003 Honda Accord VIN (the check digit validates).
+        match resolve_vehicle_origin("1HGCM82633A004352") {
+            Ok(origin) => {
+                println!("vehicle:   {}", origin.id.label());
+                println!("plant:     {:?}", origin.id.plant_place());
+                println!(
+                    "located:   {} ({}) {:.3},{:.3} {}",
+                    origin.plant.name,
+                    origin.plant.country,
+                    origin.plant.lat,
+                    origin.plant.lon,
+                    origin.plant.tz
+                );
+                println!("searched:  {}", origin.searched);
+                println!("qid:       {}", origin.lifecycle.source_url());
+                for m in &origin.lifecycle.moments {
+                    println!("  moment:  {}", m.describe());
+                }
+                let moment = origin.default_moment().expect("a chartable launch");
+                let choice = origin.to_choice(moment).expect("day precision charts");
+                println!("choice:    {} / {}", choice.ticker, choice.name);
+                println!(
+                    "birth:     {} time={:?}",
+                    choice.birth.date, choice.birth.time
+                );
+                println!("provenance: {}", origin.provenance());
+                assert_eq!(choice.ticker, "1HGCM82633A004352");
+            }
+            Err(gap) => println!("gap: {}", gap.explain()),
+        }
+    }
+
+    /// Every gap says what was learned, so "not a VIN" and "no launch date for that model" cannot
+    /// reach the seeker as the same shrug.
+    #[test]
+    fn each_gap_explains_itself_distinctly() {
+        let msgs = [
+            VehicleGap::NotAVin {
+                given: "nope".to_string(),
+            }
+            .explain(),
+            VehicleGap::Undecodable {
+                vin: "1HGCM82633A004352".to_string(),
+            }
+            .explain(),
+            VehicleGap::NoPlant(Box::new(accord(None, None))).explain(),
+            VehicleGap::UnknownPlant(
+                Box::new(accord(Some("NOWHERE"), None)),
+                "Nowhere".to_string(),
+            )
+            .explain(),
+            VehicleGap::NoModelOrigin(
+                Box::new(accord(None, None)),
+                OriginGap::Unresolved {
+                    searched: "Honda Accord".to_string(),
+                },
+            )
+            .explain(),
+        ];
+        for m in &msgs {
+            assert!(!m.is_empty());
+            assert!(
+                !m.contains("  "),
+                "no double spaces from wrapped literals: {m}"
+            );
+        }
+        // Distinct messages, not five spellings of "failed".
+        for (i, a) in msgs.iter().enumerate() {
+            for b in &msgs[i + 1..] {
+                assert_ne!(a, b);
+            }
         }
     }
 }

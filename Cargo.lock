@@ -58,6 +58,7 @@ dependencies = [
  "chrono-tz",
  "engine",
  "ephemeris",
+ "geo",
  "image",
  "keyring",
  "nokhwa",

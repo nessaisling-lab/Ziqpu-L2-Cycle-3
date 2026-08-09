@@ -93,7 +93,10 @@ pub use types::{
     Recommendation, SynastryReport, Theme, Tone, ToolCall, TransitBeat, Verdict, WeeklyReading,
 };
 pub use vault::{KeySource, Provider};
-pub use vin::{is_valid_vin, parse_vpic, resolve_vin, DecodeVinTool, VehicleId, VehicleSource};
+pub use vin::{
+    is_valid_vin, parse_vpic, resolve_vehicle_origin, resolve_vin, DecodeVinTool, VehicleGap,
+    VehicleId, VehicleOrigin, VehicleSource,
+};
 pub use web::{fetch_page, readable_text, Page, WebError};
 
 // The engine's synastry + pattern surface, re-exported so callers above the agents layer can

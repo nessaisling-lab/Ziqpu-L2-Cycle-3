@@ -16,6 +16,13 @@ path = "src/main.rs"
 [dependencies]
 engine = { path = "../engine" }
 ephemeris = { path = "../ephemeris" }
+# The offline gazetteer, for turning a vPIC assembly plant ("MARYSVILLE" / "OHIO" / "UNITED STATES
+# (USA)") into the lat/lon/tz a chart needs. Pure, bundled, no network and no dependencies of its
+# own, so resolving a car stays as offline as the rest of the deterministic path. Kept here rather
+# than in the UI because the whole VIN → chart resolution belongs in one place; splitting it would
+# put half the rule in a component and invite the second implementation this codebase keeps paying
+# for.
+geo = { path = "../geo" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
